@@ -1,6 +1,6 @@
 #!/bin/bash
-# ATLAS ORBITA: v10.0 - THE FINAL CORE
-# Deploys the fully autonomous trading ecosystem with an aimlapi.com-integrated AI Brain.
+# ATLAS ORBITA: v10.0 - THE FINAL CORE (Personalized)
+# Deploys the fully autonomous trading ecosystem with pre-configured API keys.
 # Run on a fresh Ubuntu 22.04 LTS instance with: sudo bash setup_vps.sh
 
 set -e
@@ -25,7 +25,7 @@ echo "### STEP 2: CREATING PROJECT STRUCTURE ###"
 mkdir -p /opt/atlasorbita/{brain,network,logs,config,data}
 cd /opt/atlasorbita
 
-# ========================== KERNEL MODULE (UPGRADED with SYSFS) ==========================
+# ========================== KERNEL MODULE ==========================
 echo "### STEP 3: BUILDING ZERO-WINDOW HOLD KERNEL MODULE ###"
 
 cat << 'EOF' > network/zero_window.c
@@ -101,7 +101,7 @@ EOF
 insmod network/zero_window.ko || echo "Kernel module might already be loaded."
 echo "zero_window" > /etc/modules-load.d/atlas-orbita.conf
 
-# ========================== PYTHON BRAIN (UPGRADED FOR AIMLAPI.COM) ==========================
+# ========================== PYTHON BRAIN ==========================
 echo "### STEP 4: CREATING THE AUTONOMOUS PYTHON BRAIN ###"
 
 cat << 'EOF' > brain/atlas_orbita.py
@@ -146,9 +146,9 @@ class Config:
     comp_profit_share: float = float(os.getenv("COMP_PROFIT_SHARE", "0.50"))
     min_gap: float = float(os.getenv("MIN_GAP", "5.0"))
     min_spread: float = float(os.getenv("MIN_SPREAD", "0.003"))
-    profit_exit_drop: float = float(os.getenv("PROFIT_EXIT_DROP", "0.0015")) # 0.15% drop from peak
+    profit_exit_drop: float = float(os.getenv("PROFIT_EXIT_DROP", "0.0015"))
     hold_time: float = float(os.getenv("HOLD_TIME", "20.0"))
-    max_drawdown: float = float(os.getenv("MAX_DRAWDOWN", "0.01")) # 1% Stop Loss
+    max_drawdown: float = float(os.getenv("MAX_DRAWDOWN", "0.01"))
     mexc_ip: str = os.getenv("MEXC_IP", "52.74.124.83")
     interface: str = os.getenv("INTERFACE", "eth0")
     enable_stealth: bool = os.getenv("ENABLE_STEALTH", "false").lower() == "true"
@@ -164,7 +164,7 @@ CONFIG = Config()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', handlers=[logging.FileHandler(CONFIG.log_file), logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger("ATLAS-ORBITA")
 
-# ========================== CORE DATA STRUCTURES ==========================
+# ========================== CORE DATA STRUCTURES & MANAGERS ==========================
 class State(Enum): IDLE, ENTERING_POSITION, IN_POSITION, EXITING = auto(), auto(), auto(), auto()
 class ExitReason(Enum): STOP_LOSS, TIMEOUT, TRAILING_STOP = auto(), auto(), auto()
 
@@ -172,7 +172,6 @@ class ExitReason(Enum): STOP_LOSS, TIMEOUT, TRAILING_STOP = auto(), auto(), auto
 class Position:
     entry_price: float; quantity: float; entry_time: float; stake: float; order_id: str; metadata: Dict = field(default_factory=dict)
 
-# ========================== ATOMIC STATE & HISTORY MANAGERS ==========================
 class StateManager:
     def __init__(self, file_path: str):
         self.file_path = Path(file_path); self.tmp_path = self.file_path.with_suffix('.tmp')
@@ -182,10 +181,10 @@ class StateManager:
             os.rename(self.tmp_path, self.file_path)
         except Exception as e: logger.error(f"Failed to save state: {e}")
     def load(self) -> Optional[Dict]:
-        if not self.file_path.exists(): return None
-        try:
-            with self.file_path.open('r') as f: return json.load(f)
-        except Exception as e: return None
+        if self.file_path.exists():
+            try:
+                with self.file_path.open('r') as f: return json.load(f)
+            except Exception: return None
     def clear(self):
         if self.file_path.exists(): self.file_path.unlink()
 
@@ -197,17 +196,10 @@ class TradeHistoryManager(StateManager):
 # ========================== AI BRAIN (aimlapi.com) ==========================
 class AIBrain:
     def __init__(self):
-        self.client = None
-        if CONFIG.aiml_api_key:
-            self.client = httpx.AsyncClient(
-                base_url="https://api.aimlapi.com/v1",
-                headers={"Authorization": f"Bearer {CONFIG.aiml_api_key}", "Content-Type": "application/json"},
-                timeout=20.0
-            )
+        self.client = httpx.AsyncClient(base_url="https://api.aimlapi.com/v1", headers={"Authorization": f"Bearer {CONFIG.aiml_api_key}", "Content-Type": "application/json"}, timeout=20.0) if CONFIG.aiml_api_key else None
         self.models = [CONFIG.primary_model] + CONFIG.fallback_models
-
     async def should_trade(self, gap: float, spread: float, balance: float) -> bool:
-        if not self.client: return True # Default to yes if AI is not configured
+        if not self.client: return True
         prompt = f"Arbitrage opportunity: gap=${gap:.2f}, spread={spread:.4%}. My balance is ${balance:.2f}. Is this a high-probability, low-risk entry? Answer with only JSON: {{\"trade\": boolean, \"confidence\": float, \"reason\": \"string\"}}"
         for model in self.models:
             try:
@@ -218,40 +210,33 @@ class AIBrain:
                     if decision.get("trade") and decision.get("confidence", 0) > 0.75:
                         logger.info(f"🧠 AI says YES (model: {model}, confidence: {decision['confidence']:.0%}): {decision.get('reason')}")
                         return True
-                    else:
-                        logger.info(f"🧠 AI says NO (model: {model}, confidence: {decision.get('confidence', 0):.0%}): {decision.get('reason', 'Low confidence')}")
-                        return False
+                    logger.info(f"🧠 AI says NO (model: {model}, confidence: {decision.get('confidence', 0):.0%}): {decision.get('reason', 'Low confidence')}")
+                    return False
             except Exception as e:
                 logger.warning(f"AI model {model} failed: {e}. Trying fallback.")
-        logger.warning("All AI models failed. Proceeding without AI confirmation.")
         return True
 
 # ========================== NETWORK WARFARE & TRADING ENGINE ==========================
 class NetworkWarfareEngine:
-    def __init__(self): self.ghost_hold_active = False
     def _run_cmd(self, cmd: List[str]):
         if os.geteuid() == 0: subprocess.run(cmd, check=False, capture_output=True)
-    def _set_sysfs(self, param: str, value: str):
-        self._run_cmd(["sh", "-c", f"echo {value} > /sys/module/zero_window/parameters/{param}"])
+    def _set_sysfs(self, param: str, value: str): self._run_cmd(["sh", "-c", f"echo {value} > /sys/module/zero_window/parameters/{param}"])
     async def set_zero_window(self, active: bool):
-        if not CONFIG.enable_stealth: return
-        self._set_sysfs("target_ip_str", CONFIG.mexc_ip); self._set_sysfs("enable_hold", "1" if active else "0")
+        if CONFIG.enable_stealth: self._set_sysfs("target_ip_str", CONFIG.mexc_ip); self._set_sysfs("enable_hold", "1" if active else "0")
     async def set_ghost_hold(self, active: bool, delay_ms: int = 0):
-        if not CONFIG.enable_ghost_hold: return
-        self._run_cmd(["tc", "qdisc", "del", "dev", CONFIG.interface, "root"])
-        if active: self._run_cmd(["tc", "qdisc", "add", "dev", CONFIG.interface, "root", "netem", "delay", f"{delay_ms}ms"])
-        self.ghost_hold_active = active
+        if CONFIG.enable_ghost_hold:
+            self._run_cmd(["tc", "qdisc", "del", "dev", CONFIG.interface, "root"])
+            if active: self._run_cmd(["tc", "qdisc", "add", "dev", CONFIG.interface, "root", "netem", "delay", f"{delay_ms}ms"])
 
 class HyperTradingEngine:
     def __init__(self):
-        self.network = NetworkWarfareEngine(); self.ai = AIBrain(); self.state = State.IDLE
+        self.network, self.ai, self.state = NetworkWarfareEngine(), AIBrain(), State.IDLE
         self.position: Optional[Position] = None; self.balance = CONFIG.base_stake * 10
         self.trade_history = []; self.performance = {"win_rate": 0.0, "pnl": 0.0}
         self.trade_lock = asyncio.Lock(); self.last_trade_time = 0; self.consecutive_losses = 0
         self.compounded_profit = 0.0; self.daily_pnl = 0.0; self.current_day = datetime.now().day
         self.state_mgr = StateManager(CONFIG.state_file); self.history_mgr = TradeHistoryManager(CONFIG.trade_history_file)
         self.mexc = MEXCClient(); self.mexc_prices = deque(maxlen=100); self.binance_prices = deque(maxlen=100)
-
     async def initialize(self):
         s = self.state_mgr.load()
         if s and "position" in s and s["position"]:
@@ -262,27 +247,21 @@ class HyperTradingEngine:
         if not CONFIG.dry_run:
             bal = await self.mexc.get_balance(); self.balance = bal if bal is not None else self.balance
         logger.info(f"⚡ ENGINE v10.0 | Mode: {'LIVE' if not CONFIG.dry_run else 'DRY RUN'} | Balance: ${self.balance:.2f} | PnL: ${self.performance['pnl']:.2f}")
-
     def _update_performance(self):
         if not self.trade_history: return
         wins = [t['pnl'] for t in self.trade_history if t.get('pnl', 0) > 0]
         self.performance["pnl"] = sum(t.get('pnl', 0) for t in self.trade_history)
         self.performance["win_rate"] = len(wins) / len(self.trade_history) if self.trade_history else 0
-
     def _can_trade(self) -> bool:
         if datetime.now().day != self.current_day: self.daily_pnl, self.current_day, self.consecutive_losses = 0.0, datetime.now().day, 0
         if self.daily_pnl < -(CONFIG.base_stake * 2): return False
         return self.consecutive_losses < 5 and time.time() - self.last_trade_time > 2 and self.state == State.IDLE
-
     async def enter(self, price: float, gap: float, spread: float):
         async with self.trade_lock:
-            if not self._can_trade(): return
-            if not await self.ai.should_trade(gap, spread, self.balance): return
-
+            if not self._can_trade() or not await self.ai.should_trade(gap, spread, self.balance): return
             self.state = State.ENTERING_POSITION
             stake = self.balance * CONFIG.usage_rate + self.compounded_profit * CONFIG.comp_profit_share
-            qty = (max(CONFIG.base_stake, stake)) / price
-
+            qty = max(CONFIG.base_stake, stake) / price
             await self.network.set_ghost_hold(True, int(CONFIG.artificial_delay * 1000)); await self.network.set_zero_window(True)
             try:
                 order = await self.mexc.place_order("BUY", qty) if not CONFIG.dry_run else {"orderId": f"dry_{int(time.time())}"}
@@ -294,13 +273,10 @@ class HyperTradingEngine:
             finally:
                 await self.network.set_ghost_hold(False); await self.network.set_zero_window(False)
                 if self.state != State.IN_POSITION: self.state = State.IDLE
-
     async def exit(self, price: float, reason: ExitReason):
-        if self.state != State.IN_POSITION: return
+        if self.state != State.IN_POSITION or not self.position: return
         async with self.trade_lock:
-            if not self.position: return
-            self.state = State.EXITING
-            pnl = (price - self.position.entry_price) * self.position.quantity
+            self.state = State.EXITING; pnl = (price - self.position.entry_price) * self.position.quantity
             order = await self.mexc.place_order("SELL", self.position.quantity) if not CONFIG.dry_run else {"orderId": "dry_sell"}
             if order:
                 self.balance += pnl; self.daily_pnl += pnl
@@ -310,7 +286,6 @@ class HyperTradingEngine:
                 logger.info(f"💸 EXITED: PnL: ${pnl:.2f} | Reason: {reason.name}")
                 self.position = None; self.state_mgr.clear()
             self.state = State.IDLE
-
     def manage(self, price: float):
         if self.state != State.IN_POSITION or not self.position: return
         p = self.position
@@ -323,7 +298,7 @@ class HyperTradingEngine:
 # ========================== MEXC CLIENT & DATA COLLECTOR ==========================
 class MEXCClient:
     def __init__(self):
-        self.api, self.sec = CONFIG.mexc_api_key, CONFIG.mexc_secret.encode(); self.url = "https://api.mexc.com"
+        self.api, self.sec, self.url = CONFIG.mexc_api_key, CONFIG.mexc_secret.encode(), "https://api.mexc.com"
         self.client = httpx.AsyncClient(timeout=10.0)
     async def _sign(self, p: Dict) -> str: return hmac.new(self.sec, '&'.join([f'{k}={v}' for k, v in sorted(p.items())]).encode(), hashlib.sha256).hexdigest()
     async def get_balance(self) -> Optional[float]:
@@ -345,7 +320,7 @@ class MEXCClient:
 
 class MarketDataCollector:
     def __init__(self, e: HyperTradingEngine): self.e, self.run = e, True
-    async def _stream(self, uri: str, name: str, h):
+    async def _stream(self, uri: str, h):
         while self.run:
             try:
                 async with websockets.connect(uri) as ws: await h(ws)
@@ -356,8 +331,8 @@ class MarketDataCollector:
     async def _bina(self, ws):
         async for m in ws: self.e.binance_prices.append(float(json.loads(m).get("a", 0)))
     def start(self):
-        asyncio.create_task(self._stream("wss://wbs.mexc.com/ws", "MEXC", self._mexc))
-        asyncio.create_task(self._stream(f"wss://stream.binance.com:9443/ws/{CONFIG.symbol.lower()}@bookTicker", "Binance", self._bina))
+        asyncio.create_task(self._stream("wss://wbs.mexc.com/ws", self._mexc))
+        asyncio.create_task(self._stream(f"wss://stream.binance.com:9443/ws/{CONFIG.symbol.lower()}@bookTicker", self._bina))
 
 # ========================== MAIN CONTROLLER ==========================
 async def main():
@@ -391,11 +366,11 @@ echo "### STEP 5: CREATING CONFIGURATION & SERVICE FILES ###"
 cat << 'EOF' > /opt/atlasorbita/config/.env
 # === ATLAS ORBITA v10.0 - THE FINAL CORE ===
 # --- API KEYS (REQUIRED) ---
-MEXC_API_KEY=your_mexc_api_key_here
-MEXC_SECRET=your_mexc_secret_here
+MEXC_API_KEY=mx0vglAdCZZBjbfXRt
+MEXC_SECRET=c6c8650a9c0b4d2cb9a092e5a9dccd79
 
 # --- AI BRAIN (aimlapi.com) ---
-AIML_API_KEY=your_aiml_api_key_here
+AIML_API_KEY=cfe750da18466232ffdbf53f6fc8e112
 
 # --- AI MODELS (Customize if needed) ---
 PRIMARY_MODEL=deepseek-ai/DeepSeek-V4-Pro
